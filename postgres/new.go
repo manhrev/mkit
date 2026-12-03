@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"regexp"
 
 	"github.com/manhrev/mkit/config"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/golang-migrate/migrate/v4/database/cockroachdb"
 	migratepgx "github.com/golang-migrate/migrate/v4/database/pgx/v5"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -26,15 +28,25 @@ import (
 // DefaultMigrationsPath is used by New when cfg.IsMigrateSchema is set.
 const DefaultMigrationsPath = "migrations"
 
-// New connects to Postgres via pgxpool and, if cfg.IsMigrateSchema is set,
-// runs schema migrations before returning. With cfg.SkipPing it skips the
-// startup ping (migrations still connect).
-func New(ctx context.Context, appCfg *config.App, logger *slog.Logger) (*pgxpool.Pool, error) {
-	cfg := appCfg.Postgres
+var validSchemaRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+func validateSchema(schema string) error {
+	if !validSchemaRe.MatchString(schema) {
+		return fmt.Errorf("invalid schema %q: must match %s", schema, validSchemaRe.String())
+	}
+	return nil
+}
+
+func buildPoolConfig(cfg *config.Postgres) (*pgxpool.Config, error) {
 	if cfg == nil || cfg.ConnectionParams == nil {
 		return nil, fmt.Errorf("postgres: config is nil")
 	}
 	cp := cfg.ConnectionParams
+	if cp.Schema != "" {
+		if err := validateSchema(cp.Schema); err != nil {
+			return nil, fmt.Errorf("postgres: %w", err)
+		}
+	}
 
 	// Built via net/url (not raw Sprintf interpolation) so a password
 	// containing special characters (space, @, :, ...) doesn't corrupt the
@@ -54,11 +66,28 @@ func New(ctx context.Context, appCfg *config.App, logger *slog.Logger) (*pgxpool
 
 	poolConfig.MaxConns = int32(cfg.MaxOpenConn)
 	poolConfig.MinConns = int32(cfg.MaxIdleConn) // pgxpool has no direct MaxIdleConn analog; MinConns is the closest fit
+	if cp.Schema != "" {
+		poolConfig.ConnConfig.RuntimeParams["search_path"] = cp.Schema
+	}
 
 	// Safe unconditionally: when tracing is disabled, no TracerProvider is
 	// ever registered, so otelpgx falls back to the global no-op provider
 	// (negligible overhead), matching the otelhttp wiring in serve.go.
 	poolConfig.ConnConfig.Tracer = otelpgx.NewTracer(otelpgx.WithDisableAcquireTracer())
+
+	return poolConfig, nil
+}
+
+// New connects to Postgres via pgxpool and, if cfg.IsMigrateSchema is set,
+// runs schema migrations before returning. With cfg.SkipPing it skips the
+// startup ping (migrations still connect). When ConnectionParams.Schema is set,
+// every connection sets search_path to it and migrations target that schema.
+func New(ctx context.Context, appCfg *config.App, logger *slog.Logger) (*pgxpool.Pool, error) {
+	cfg := appCfg.Postgres
+	poolConfig, err := buildPoolConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
@@ -73,7 +102,7 @@ func New(ctx context.Context, appCfg *config.App, logger *slog.Logger) (*pgxpool
 	}
 
 	if cfg.IsMigrateSchema {
-		if err := Migrate(pool, DefaultMigrationsPath, cfg.IsCockroach, logger); err != nil {
+		if err := MigrateSchema(ctx, pool, DefaultMigrationsPath, cfg.ConnectionParams.Schema, cfg.IsCockroach, logger); err != nil {
 			pool.Close()
 			return nil, fmt.Errorf("postgres: error migrating database: %w", err)
 		}
@@ -82,13 +111,33 @@ func New(ctx context.Context, appCfg *config.App, logger *slog.Logger) (*pgxpool
 	return pool, nil
 }
 
-// Migrate runs schema migrations found under migrationsPath against pool.
-// It opens a database/sql handle from the pool (golang-migrate's driver API
-// requires one), scoped to this call only. cockroach picks the cockroachdb
-// driver; its lock fails fast (database.ErrLocked) instead of waiting, and a
-// crash mid-migration leaves the row in schema_lock until deleted by hand.
+// Migrate runs schema migrations found under migrationsPath against pool using
+// the connection's default schema. Kept for backwards compatibility; use
+// MigrateSchema to target a specific schema.
 func Migrate(pool *pgxpool.Pool, migrationsPath string, cockroach bool, logger *slog.Logger) error {
-	logger.Info("postgres: running migrations", "path", migrationsPath, "cockroach", cockroach)
+	return MigrateSchema(context.Background(), pool, migrationsPath, "", cockroach, logger)
+}
+
+// MigrateSchema runs schema migrations found under migrationsPath against pool.
+// When schema is non-empty, it ensures the schema exists (CREATE SCHEMA IF NOT
+// EXISTS) and stores golang-migrate's schema_migrations table inside it.
+// cockroach picks the cockroachdb driver; its lock fails fast
+// (database.ErrLocked) instead of waiting, and a crash mid-migration leaves the
+// row in schema_lock until deleted by hand.
+func MigrateSchema(ctx context.Context, pool *pgxpool.Pool, migrationsPath, schema string, cockroach bool, logger *slog.Logger) error {
+	if schema != "" {
+		if err := validateSchema(schema); err != nil {
+			return fmt.Errorf("postgres: %w", err)
+		}
+	}
+
+	logger.Info("postgres: running migrations", "path", migrationsPath, "schema", schema, "cockroach", cockroach)
+
+	if schema != "" {
+		if _, err := pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{schema}.Sanitize()); err != nil {
+			return fmt.Errorf("postgres: ensure schema %q: %w", schema, err)
+		}
+	}
 
 	db := stdlib.OpenDBFromPool(pool)
 	defer db.Close()
@@ -100,7 +149,9 @@ func Migrate(pool *pgxpool.Pool, migrationsPath string, cockroach bool, logger *
 	if cockroach {
 		driver, err = cockroachdb.WithInstance(db, &cockroachdb.Config{})
 	} else {
-		driver, err = migratepgx.WithInstance(db, &migratepgx.Config{})
+		driver, err = migratepgx.WithInstance(db, &migratepgx.Config{
+			SchemaName: schema,
+		})
 	}
 	if err != nil {
 		return fmt.Errorf("postgres: init migrate driver: %w", err)

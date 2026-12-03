@@ -41,8 +41,8 @@ type Postgres struct {
 	MaxIdleConn int
 }
 
-// PostgresConnectionParams: every field is required. Host is a hostname or
-// IP, Port > 0, SSLMode is disable, require or verify-full.
+// PostgresConnectionParams: every field except Schema is required. Host is a
+// hostname or IP, Port > 0, SSLMode is disable, require or verify-full.
 type PostgresConnectionParams struct {
 	Host     string
 	Port     int
@@ -50,6 +50,10 @@ type PostgresConnectionParams struct {
 	Password string
 	DBName   string
 	SSLMode  string
+	// Schema is optional; when set, every pooled connection sets search_path
+	// to it and migrations create the schema if missing and store
+	// schema_migrations inside it (isolating apps sharing one Postgres DB).
+	Schema string
 }
 
 // Redis: Host (hostname or IP) is required.
